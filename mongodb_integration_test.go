@@ -2123,3 +2123,69 @@ func ioCopy(dst, src net.Conn) (int64, error) {
 		}
 	}
 }
+
+// TestIntegration_IdleStreamAdvancesResumeToken checks that a stream whose
+// filter matches nothing still moves its saved resume token forward as other
+// collections are written, and that the saved token resumes cleanly. Without
+// this, a quiet stream keeps the token of its last matching event until it
+// falls off the oplog (ChangeStreamHistoryLost).
+func TestIntegration_IdleStreamAdvancesResumeToken(t *testing.T) {
+	_, db, _ := setupIntegrationTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	quiet := db.Collection("quiet")
+	busy := db.Collection("busy")
+	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.M{"ns.coll": "quiet"}}}}
+	csOpts := options.ChangeStream().SetMaxAwaitTime(100 * time.Millisecond)
+
+	cs, err := db.Watch(ctx, pipeline, csOpts)
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	store := &csResumeStore{}
+	tr := buMustNewChannelTransport(t, transportOptions{resumeTokenStore: store})
+	loopCtx, stopLoop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = tr.consumeChanges(loopCtx, cs, "key", func() {}, 0)
+	}()
+
+	advanced := eventuallyIntegration(15*time.Second, func() bool {
+		if _, err := busy.InsertOne(ctx, bson.M{"at": time.Now().UnixNano()}); err != nil {
+			t.Fatalf("insert busy: %v", err)
+		}
+		got := store.savedTokens()
+		return len(got) >= 2 && got[0] != got[len(got)-1]
+	})
+	stopLoop()
+	<-done
+	_ = cs.Close(ctx)
+	if !advanced {
+		t.Fatalf("resume token did not advance while idle, saved = %v", store.savedTokens())
+	}
+
+	got := store.savedTokens()
+	last := csToken(got[len(got)-1])
+	resumed, err := db.Watch(ctx, pipeline, options.ChangeStream().SetResumeAfter(last))
+	if err != nil {
+		t.Fatalf("resume from idle token: %v", err)
+	}
+	defer func() { _ = resumed.Close(ctx) }()
+
+	if _, err := quiet.InsertOne(ctx, bson.M{"name": "after-idle"}); err != nil {
+		t.Fatalf("insert quiet: %v", err)
+	}
+	if !resumed.Next(ctx) {
+		t.Fatalf("no event after resuming from idle token: %v", resumed.Err())
+	}
+	var doc changeStreamDoc
+	if err := resumed.Decode(&doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if doc.NS.Coll != "quiet" {
+		t.Fatalf("first event after resume is from %q, want quiet", doc.NS.Coll)
+	}
+}
