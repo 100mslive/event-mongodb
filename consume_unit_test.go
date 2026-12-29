@@ -190,4 +190,3 @@ func TestConsumeChanges_ExitsWhenCursorClosed(t *testing.T) {
 	tr := buMustNewChannelTransport(t, transportOptions{})
 	runConsume(t, tr, newCsFakeStream(), 0)
 }
-
