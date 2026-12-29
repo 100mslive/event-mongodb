@@ -61,6 +61,7 @@ func (s *buFakeStream) ResumeToken() bson.Raw {
 	return nil
 }
 
+func (s *buFakeStream) ID() int64                     { return 1 }
 func (s *buFakeStream) Err() error                    { return s.err }
 func (s *buFakeStream) Close(_ context.Context) error { return nil }
 
