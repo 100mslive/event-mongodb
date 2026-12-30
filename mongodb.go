@@ -99,6 +99,11 @@ const defaultResumeTokenCollection = "_event_resume_tokens"
 // losing progress while reducing write amplification.
 const resumeTokenSaveInterval = 5 * time.Second
 
+// idleResumeTokenSaveInterval is the minimum interval between resume token
+// saves while the change stream returns no events. It must stay well below the
+// oplog retention window so a quiet stream can always resume.
+const idleResumeTokenSaveInterval = time.Minute
+
 // detachedTimeout is the timeout for operations that use a detached context
 // (context.Background) to survive parent cancellation — resume token saves,
 // ack store writes, change stream close, and fan-out publishes.
@@ -1163,20 +1168,62 @@ func (t *Transport) watchOnce(ctx context.Context, onConnected func()) error {
 	}
 	// Note: startFromPast case is handled above before opening the change stream
 
-	// Process changes
+	return t.consumeChanges(ctx, cs, resumeKey, onConnected, idleResumeTokenSaveInterval)
+}
+
+// consumeChanges processes events from cs until the stream errors or ctx is
+// cancelled, persisting the resume token as it goes.
+//
+// Tokens are saved after processed events (throttled to resumeTokenSaveInterval)
+// and also while the stream is idle: an empty getMore still advances the
+// cursor's post-batch resume token, and that is saved at most once per
+// idleSaveInterval. Without the idle save, a stream whose filter rarely matches
+// keeps the token of its last matching event, which eventually falls off the
+// oplog and makes the next resume fail with ChangeStreamHistoryLost.
+func (t *Transport) consumeChanges(ctx context.Context, cs changeStream, resumeKey string, onConnected func(), idleSaveInterval time.Duration) error {
 	connected := false
 	lastTokenSave := time.Now()
 	var pendingToken bson.Raw
+	// Set when an event fails to process and cleared by the next success, so an
+	// idle save never moves the token past an event that should be reprocessed.
+	failedSinceSave := false
 	eventCount := 0
 	t.logger.Debug("entering change stream loop")
-	for cs.Next(ctx) {
+	for {
+		if !cs.TryNext(ctx) {
+			// ID 0 means the server closed the cursor (e.g. invalidate) without an error.
+			if cs.Err() != nil || ctx.Err() != nil || cs.ID() == 0 {
+				break
+			}
+			// Empty batch: the cursor's resume token covers everything returned so far.
+			if t.resumeTokenStore != nil && !failedSinceSave {
+				interval := idleSaveInterval
+				if pendingToken != nil {
+					interval = resumeTokenSaveInterval
+				}
+				if time.Since(lastTokenSave) >= interval {
+					if token := cs.ResumeToken(); token != nil {
+						if err := t.saveResumeToken(resumeKey, token); err != nil {
+							t.logger.Warn("failed to save idle resume token", "error", err)
+						} else {
+							pendingToken = nil
+							lastTokenSave = time.Now()
+						}
+					}
+				}
+			}
+			continue
+		}
+
 		eventCount++
 		if err := t.processChange(ctx, cs); err != nil {
 			t.logger.Error("failed to process change", "event_count", eventCount, "error", err)
 			t.onError(err)
 			// Skip resume token save on failure to allow reprocessing
+			failedSinceSave = true
 			continue
 		}
+		failedSinceSave = false
 
 		// Log periodic progress (every 10000 events to reduce log noise at high throughput)
 		if eventCount%10000 == 0 {
@@ -1285,6 +1332,7 @@ type changeStream interface {
 	Next(ctx context.Context) bool
 	TryNext(ctx context.Context) bool
 	ResumeToken() bson.Raw
+	ID() int64
 	Err() error
 	Close(ctx context.Context) error
 }
